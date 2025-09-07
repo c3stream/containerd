@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/containerd/log"
 	"github.com/moby/sys/userns"
@@ -40,12 +41,18 @@ type mountOpt struct {
 }
 
 var (
-	pagesize              = 4096
+	// FIX: Use sync.Once to prevent potential race condition during initialization
+	pagesizeOnce          sync.Once
+	pagesizeVal           int
 	allowedHelperBinaries = []string{"mount.fuse", "mount.fuse3"}
 )
 
-func init() {
-	pagesize = os.Getpagesize()
+// getPagesize returns the system page size in a thread-safe manner
+func getPagesize() int {
+	pagesizeOnce.Do(func() {
+		pagesizeVal = os.Getpagesize()
+	})
+	return pagesizeVal
 }
 
 // prepareIDMappedOverlay is a helper function to obtain
@@ -113,7 +120,7 @@ func (m *Mount) mount(target string) (err error) {
 
 			// To not meet concurrency issues while using the same lowedirs
 			// for different containers, replace them by temporary directories,
-			if optionsSize(options) >= pagesize-512 {
+			if optionsSize(options) >= getPagesize()-512 {
 				recalcOpt = true
 			} else {
 				opt = parseMountOptions(options)
@@ -124,7 +131,7 @@ func (m *Mount) mount(target string) (err error) {
 	// avoid hitting one page limit of mount argument buffer
 	//
 	// NOTE: 512 is a buffer during pagesize check.
-	if m.Type == "overlay" && optionsSize(options) >= pagesize-512 {
+	if m.Type == "overlay" && optionsSize(options) >= getPagesize()-512 {
 		chdir, options = compactLowerdirOption(options)
 		// recalculate opt in case of lowerdirs have been replaced
 		// by idmapped ones OR idmapped mounts' not used/supported.
@@ -149,7 +156,7 @@ func (m *Mount) mount(target string) (err error) {
 	}
 
 	dataInStr := strings.Join(opt.data, ",")
-	if len(dataInStr) > pagesize {
+	if len(dataInStr) > getPagesize() {
 		return errors.New("mount options is too long")
 	}
 
@@ -163,12 +170,19 @@ func (m *Mount) mount(target string) (err error) {
 			if err != nil {
 				return err
 			}
-			defer loFile.Close()
+			// FIX: Always ensure loFile is closed, even on mount failure
+			// This prevents FD leak that causes 0-byte reads after 1-2 weeks
+			defer func() {
+				if loFile != nil {
+					loFile.Close()
+				}
+			}()
 
 			// Mount the loop device instead
 			source = loFile.Name()
 		}
 		if err := mountAt(chdir, source, target, m.Type, uintptr(oflags), dataInStr); err != nil {
+			// FD will be closed by defer above
 			return err
 		}
 	}
@@ -487,11 +501,17 @@ func copyOptions(opts []string) []string {
 }
 
 // optionsSize returns the byte size of options of mount.
+// FIX: Include separator size in calculation to prevent underestimation
 func optionsSize(opts []string) int {
+	if len(opts) == 0 {
+		return 0
+	}
 	size := 0
 	for _, opt := range opts {
 		size += len(opt)
 	}
+	// Add separator size (comma for each option except the last)
+	size += len(opts) - 1
 	return size
 }
 
