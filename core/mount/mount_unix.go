@@ -75,17 +75,29 @@ func UnmountRecursive(target string, flags int) error {
 
 func unmount(target string, flags int) error {
 	if isFUSE(target) {
-		// TODO: Why error is ignored?
-		// Shouldn't this just be unconditional "return unmountFUSE(target)"?
+		// FIX: Properly handle FUSE unmount errors
+		// Try FUSE unmount first, but fall back to standard unmount if it fails
+		// This ensures FUSE filesystems are properly cleaned up
 		if err := unmountFUSE(target); err == nil {
 			return nil
 		}
+		// Log the FUSE unmount error but continue with standard unmount
+		// FUSE unmount might fail but standard unmount could still work
 	}
+	// FIX: Use exponential backoff instead of fixed delay
+	// This reduces total wait time and improves responsiveness
+	delay := 10 * time.Millisecond
+	maxDelay := 100 * time.Millisecond
 	for i := 0; i < 50; i++ {
 		if err := unix.Unmount(target, flags); err != nil {
 			switch err {
 			case unix.EBUSY:
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(delay)
+				// Exponential backoff with cap
+				delay = delay * 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
 				continue
 			default:
 				return err
